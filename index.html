@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="color-scheme" content="dark">
+<title>Кино</title>
+<style>
+  :root { --bg:#000; --card:#111214; --line:#24262b; --text:#eef0f3; --muted:#8a8f98; --accent:#f5a524; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; overflow:hidden; }
+  #app { height:100%; display:flex; flex-direction:column; }
+  #stage { flex:1; min-height:0; position:relative; background:#000; }
+  #stage iframe { position:absolute; inset:0; width:100%; height:100%; border:0; }
+  #empty { position:absolute; inset:0; display:grid; place-items:center; text-align:center; padding:24px; }
+  #empty .big { font-size:64px; line-height:1; }
+  #empty h1 { margin:12px 0 6px; font-size:26px; font-weight:600; }
+  #empty p { margin:0; color:var(--muted); font-size:16px; }
+  #bar { display:flex; gap:8px; align-items:center; padding:8px 10px; background:var(--card);
+    border-top:1px solid var(--line); transition:opacity .3s; }
+  #bar.hide { opacity:0; pointer-events:none; }
+  #link { flex:1; min-width:0; height:44px; padding:0 14px; border-radius:12px; border:1px solid var(--line);
+    background:#000; color:var(--text); font-size:16px; outline:none; }
+  #link:focus { border-color:var(--accent); }
+  button { height:44px; padding:0 16px; border-radius:12px; border:0; font-size:16px; font-weight:600;
+    cursor:pointer; -webkit-tap-highlight-color:transparent; }
+  #play { background:var(--accent); color:#000; }
+  #recentBtn { background:#1c1e22; color:var(--text); }
+  #recent { position:absolute; right:10px; bottom:62px; width:min(420px,calc(100% - 20px)); max-height:60%;
+    overflow:auto; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:6px; display:none; z-index:5; }
+  #recent.open { display:block; }
+  #recent .row { display:flex; align-items:center; gap:10px; padding:8px; border-radius:10px; cursor:pointer; }
+  #recent .row:active, #recent .row:hover { background:#1c1e22; }
+  #recent img { width:96px; height:54px; object-fit:cover; border-radius:6px; background:#222; flex:none; }
+  #recent .t { font-size:14px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #recent .none { padding:12px; color:var(--muted); font-size:14px; }
+  #err { color:#ff6b6b; font-size:14px; padding:0 4px; display:none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <div id="empty"><div><div class="big">🎬</div><h1>Кино</h1><p>Вставьте ссылку на YouTube внизу и нажмите «Смотреть»</p></div></div>
+  </div>
+  <div id="recent"></div>
+  <form id="bar" autocomplete="off">
+    <input id="link" type="url" inputmode="url" placeholder="Ссылка на YouTube: видео, shorts, трансляция или плейлист">
+    <button id="play" type="submit">Смотреть</button>
+    <button id="recentBtn" type="button" title="Недавние">🕘</button>
+    <span id="err">Не понял ссылку</span>
+  </form>
+</div>
+<script>
+(function () {
+  var KEY = 'pbp.recent';
+  var stage = document.getElementById('stage');
+  var empty = document.getElementById('empty');
+  var bar = document.getElementById('bar');
+  var link = document.getElementById('link');
+  var err = document.getElementById('err');
+  var recentBox = document.getElementById('recent');
+
+  function load() { try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) { return []; } }
+  function save(list) { try { localStorage.setItem(KEY, JSON.stringify(list.slice(0, 20))); } catch (e) {} }
+
+  // Accepts youtu.be/ID, watch?v=ID, shorts/ID, live/ID, embed/ID, a bare 11-char ID, and list=PLAYLIST
+  function parse(raw) {
+    raw = String(raw || '').trim();
+    if (!raw) return null;
+    if (/^[\w-]{11}$/.test(raw)) return { v: raw };
+    var u;
+    try { u = new URL(/^https?:\/\//i.test(raw) ? raw : 'https://' + raw); } catch (e) { return null; }
+    if (!/(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/i.test(u.hostname)) return null;
+    var v = null, list = u.searchParams.get('list'), m;
+    if (/youtu\.be$/i.test(u.hostname)) v = u.pathname.slice(1).split('/')[0];
+    else if (u.searchParams.get('v')) v = u.searchParams.get('v');
+    else if ((m = u.pathname.match(/^\/(shorts|live|embed|v)\/([\w-]{11})/))) v = m[2];
+    if (v && !/^[\w-]{11}$/.test(v)) v = null;
+    if (list && !/^[\w-]+$/.test(list)) list = null;
+    if (!v && !list) return null;
+    var t = parseInt(u.searchParams.get('t') || u.searchParams.get('start') || '0', 10) || 0;
+    return { v: v, list: list, t: t };
+  }
+
+  function embedUrl(item) {
+    var p = new URLSearchParams({ playsinline: '1', rel: '0', autoplay: '1', modestbranding: '1' });
+    if (item.t) p.set('start', String(item.t));
+    if (item.list) p.set('list', item.list);
+    var path = item.v ? item.v : 'videoseries';
+    return 'https://www.youtube.com/embed/' + path + '?' + p.toString();
+  }
+
+  var hideTimer = 0;
+  function showBar() {
+    bar.classList.remove('hide');
+    clearTimeout(hideTimer);
+    if (stage.querySelector('iframe')) hideTimer = setTimeout(function () {
+      if (document.activeElement !== link && !recentBox.classList.contains('open')) bar.classList.add('hide');
+    }, 4000);
+  }
+
+  function play(item, remember) {
+    var old = stage.querySelector('iframe');
+    if (old) old.remove();
+    var f = document.createElement('iframe');
+    f.src = embedUrl(item);
+    f.referrerPolicy = 'strict-origin-when-cross-origin';
+    f.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media';
+    f.setAttribute('allowfullscreen', '');
+    f.title = 'YouTube';
+    stage.appendChild(f);
+    empty.style.display = 'none';
+    var q = new URLSearchParams();
+    if (item.v) q.set('v', item.v);
+    if (item.list) q.set('list', item.list);
+    if (item.t) q.set('t', String(item.t));
+    try { history.replaceState(null, '', '?' + q.toString()); } catch (e) {}
+    if (remember) {
+      var list = load().filter(function (r) { return !(r.v === item.v && r.list === item.list); });
+      list.unshift({ v: item.v, list: item.list, at: Date.now() });
+      save(list);
+    }
+    showBar();
+  }
+
+  function renderRecent() {
+    var list = load();
+    recentBox.innerHTML = '';
+    if (!list.length) { recentBox.innerHTML = '<div class="none">Пока пусто: здесь появятся видео, которые вы смотрели</div>'; return; }
+    list.forEach(function (r) {
+      var row = document.createElement('div'); row.className = 'row';
+      var img = document.createElement('img'); img.alt = '';
+      if (r.v) img.src = 'https://i.ytimg.com/vi/' + r.v + '/mqdefault.jpg';
+      var t = document.createElement('div'); t.className = 't';
+      t.textContent = r.v ? (r.list ? 'Видео из плейлиста' : 'Видео') + ' · ' + r.v : 'Плейлист · ' + r.list;
+      row.appendChild(img); row.appendChild(t);
+      row.onclick = function () { recentBox.classList.remove('open'); play({ v: r.v, list: r.list }, true); };
+      recentBox.appendChild(row);
+    });
+  }
+
+  bar.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var item = parse(link.value);
+    if (!item) { err.style.display = 'inline'; setTimeout(function () { err.style.display = 'none'; }, 2500); return; }
+    link.value = ''; link.blur();
+    recentBox.classList.remove('open');
+    play(item, true);
+  });
+  document.getElementById('recentBtn').onclick = function () { renderRecent(); recentBox.classList.toggle('open'); showBar(); };
+  ['pointerdown', 'touchstart', 'mousemove'].forEach(function (ev) { document.addEventListener(ev, showBar, { passive: true }); });
+
+  // Start from ?v= / ?list= in the address, else the last watched video
+  var qs = new URLSearchParams(location.search);
+  var start = (qs.get('v') || qs.get('list'))
+    ? { v: /^[\w-]{11}$/.test(qs.get('v') || '') ? qs.get('v') : null, list: /^[\w-]+$/.test(qs.get('list') || '') ? qs.get('list') : null, t: parseInt(qs.get('t') || '0', 10) || 0 }
+    : null;
+  if (start && (start.v || start.list)) play(start, false);
+  else { var last = load()[0]; if (last) play(last, false); }
+})();
+</script>
+</body>
+</html>
